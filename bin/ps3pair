@@ -25,7 +25,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
 SONY_VID = 0x054C
 PS3_PIDS = {0x0268: "PLAYSTATION(R)3 Controller", 0x042F: "PS Move Navigation"}
@@ -209,9 +209,29 @@ def bluetooth_blocked():
     return ""
 
 
-def adapter_info():
-    """Default adapter address and power state, via bluetoothctl."""
-    rc, out = run(["bluetoothctl", "show"], timeout=5)
+def bctl(commands, adapter=None, timeout=10):
+    """
+    Run bluetoothctl commands, optionally against one specific adapter.
+
+    `bluetoothctl <cmd>` always talks to the default adapter, and `select`
+    only lasts for one interactive session, so anything adapter-specific has
+    to be fed in on stdin as a script.
+    """
+    script = ""
+    if adapter:
+        script += f"select {adapter}\n"
+    script += "".join(c + "\n" for c in commands) + "quit\n"
+    try:
+        p = subprocess.run(["bluetoothctl"], input=script, capture_output=True,
+                           text=True, timeout=timeout)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def adapter_info(address=None):
+    """One adapter's address, name and power state; the default when unnamed."""
+    rc, out = run(["bluetoothctl", "show"] + ([address] if address else []), timeout=5)
     m = re.search(r"Controller (" + ADDR_RE + ")", out)
     if rc != 0 or not m:
         return None
@@ -223,11 +243,83 @@ def adapter_info():
     }
 
 
-def bluez_device(address):
+def adapters():
+    """Every local Bluetooth adapter. More than one is the interesting case."""
+    rc, out = run(["bluetoothctl", "list"], timeout=5)
+    found = []
+    for line in out.splitlines():
+        m = re.match(r"Controller (" + ADDR_RE + r")\s+(.*?)(\s*\[default\])?$", line.strip())
+        if not m:
+            continue
+        info = adapter_info(m.group(1).upper()) or {
+            "address": m.group(1).upper(), "name": m.group(2).strip(), "powered": False}
+        info["name"] = info.get("name") or m.group(2).strip()
+        info["default"] = bool(m.group(3))
+        found.append(info)
+    return found
+
+
+def describe(adapters_):
+    return ", ".join(f"{a['address']} ({a['name']})" for a in adapters_)
+
+
+def pick_adapter(preferred=None, master=None, quiet=False):
+    """
+    Decide which adapter to pair against.
+
+    This only matters when the machine has more than one Bluetooth radio,
+    which is commoner than it sounds: plenty of wifi dongles and laptop cards
+    carry a Bluetooth radio on the same chip, and it may well enumerate first
+    and become BlueZ's default. A PS3 controller stores exactly one host
+    address, so the address written into it must belong to the same adapter
+    whose BlueZ record we then trust. Get that wrong and the controller pairs,
+    lights its LED, and calls a radio that never registered it.
+    """
+    found = adapters()
+    if not found:
+        return None
+    if preferred:
+        want = preferred.upper()
+        for a in found:
+            if a["address"] == want or (a["name"] or "").upper() == want:
+                return a
+        die(f"No Bluetooth adapter {preferred}. Present: {describe(found)}")
+    if len(found) == 1:
+        return found[0]
+    # Prefer the radio the controller already points at, so an existing
+    # pairing is not silently moved to a different one.
+    if master:
+        for a in found:
+            if a["address"] == master.upper():
+                return a
+    chosen = next((a for a in found if a["default"]), found[0])
+    if not quiet:
+        others = [a for a in found if a["address"] != chosen["address"]]
+        emit("warn", f"{len(found)} Bluetooth adapters here; using {chosen['address']} "
+                     f"({chosen['name']}). Others: {describe(others)}. "
+                     "Choose with --adapter.")
+    return chosen
+
+
+def find_device_adapter(address):
+    """The adapter whose device list holds this address, or None."""
     if not address:
         return None
-    rc, out = run(["bluetoothctl", "info", address], timeout=5)
-    if rc != 0 or "Device " not in out:
+    for a in adapters():
+        rc, out = bctl(["devices"], adapter=a["address"], timeout=8)
+        if re.search(r"Device\s+" + re.escape(address), out, re.I):
+            return a
+    return None
+
+
+def bluez_device(address, adapter=None):
+    if not address:
+        return None
+    if adapter:
+        rc, out = bctl([f"info {address}"], adapter=adapter, timeout=8)
+    else:
+        rc, out = run(["bluetoothctl", "info", address], timeout=5)
+    if not re.search(r"Device\s+" + re.escape(address), out, re.I):
         return None
 
     def flag(key):
@@ -274,16 +366,26 @@ def known_bluetooth_controllers():
     return result
 
 
-def collect_status():
-    adapter = adapter_info()
+def collect_status(preferred=None):
+    found = adapters()
+    adapter = pick_adapter(preferred, quiet=True) if found else None
+    local = {a["address"]: a for a in found}
     controllers = find_controllers()
     for c in controllers:
-        c["bluez"] = bluez_device(c["address"])
-        c["paired_here"] = bool(adapter and c["master"] and adapter["address"] == c["master"])
+        master = (c.get("master") or "").upper()
+        owner = find_device_adapter(c["address"])
+        c["bluez"] = bluez_device(c["address"], owner["address"] if owner else None)
+        c["bluez_adapter"] = owner["address"] if owner else None
+        c["paired_here"] = bool(master and master in local)
+        c["master_adapter"] = local[master]["name"] if master in local else None
+        # The controller answers only the address written into it. If BlueZ
+        # registered it on a different radio, it will pair and then do nothing.
+        c["mismatch"] = bool(master and owner and owner["address"] != master)
     return {
         "version": VERSION,
         "rfkill": bluetooth_blocked(),
         "adapter": adapter,
+        "adapters": found,
         "classic_bonded_only": classic_bonded_only(),
         "input_conf": INPUT_CONF,
         "controllers": controllers,
@@ -296,21 +398,25 @@ def collect_status():
 # --------------------------------------------------------------------------- #
 
 def cmd_status(args):
-    st = collect_status()
+    st = collect_status(getattr(args, "adapter", None))
     if args.json:
         print(json.dumps(st, indent=2))
         return
 
-    a = st["adapter"]
+    found = st.get("adapters") or []
     if st["rfkill"] == "hard":
         emit("error", "Bluetooth is hardware-blocked (check the airplane/radio switch)")
     elif st["rfkill"] == "soft":
         emit("warn", "Bluetooth is turned off — run: ps3pair prepare")
-    if not a:
+    if not found:
         emit("error", "No Bluetooth adapter found")
-    else:
+    for a in found:
         emit("ok" if a["powered"] else "warn",
-             f"Adapter {a['name']} {a['address']} — power {'on' if a['powered'] else 'off'}")
+             f"Adapter {a['name']} {a['address']} — power {'on' if a['powered'] else 'off'}"
+             + (" [default]" if a.get("default") else ""))
+    if len(found) > 1:
+        emit("info", f"{len(found)} adapters: a controller answers only the one whose "
+                     "address is written into it. Choose with --adapter.")
     if st["classic_bonded_only"]:
         emit("info", f"ClassicBondedOnly=true in {INPUT_CONF} (clone controllers usually need false)")
     else:
@@ -324,14 +430,23 @@ def cmd_status(args):
         if c["error"]:
             emit("error", c["error"])
         else:
+            where = ""
+            if c["paired_here"]:
+                where = f" ({c['master_adapter']}, this machine)" if c.get("master_adapter") \
+                    else " (this machine)"
             emit("ok" if c["paired_here"] else "info",
-                 f"host address:       {c['master']}{' (this machine)' if c['paired_here'] else ''}")
+                 f"host address:       {c['master']}{where}")
         b = c["bluez"]
         if b:
             emit("ok" if b["trusted"] else "info",
                  f"BlueZ: trusted={b['trusted']} connected={b['connected']}")
         else:
             emit("info", "BlueZ: not registered yet")
+        if c.get("mismatch"):
+            emit("error",
+                 f"Mismatch: the controller calls {c['master']}, but BlueZ registered it on "
+                 f"{c['bluez_adapter']}. It will pair and then do nothing. Fix with: "
+                 f"ps3pair pair --adapter {c['bluez_adapter']}")
 
     usb = {c["address"] for c in st["controllers"]}
     for k in st["known"]:
@@ -342,25 +457,27 @@ def cmd_status(args):
              f"({'connected' if k.get('connected') else 'not connected'})")
 
 
-def ensure_powered():
+def ensure_powered(preferred=None, master=None):
     blocked = bluetooth_blocked()
     if blocked == "hard":
         die("Bluetooth is hardware-blocked (check the airplane/radio switch)")
-    a = adapter_info()
+    a = pick_adapter(preferred, master)
     if a and a["powered"] and not blocked:
         emit("ok", f"Bluetooth is on ({a['name']} {a['address']})")
         return a
 
+    want = a["address"] if a else None
     emit("info", "Turning Bluetooth on")
     if shutil.which("omarchy-bluetooth-power"):
         run(["omarchy-bluetooth-power", "on"], timeout=15)
     else:
         run(["rfkill", "unblock", "bluetooth"])
         time.sleep(1)
-        run(["bluetoothctl", "power", "on"])
+    # Power the adapter we actually chose, not whichever is default.
+    bctl(["power on"], adapter=want)
 
     for _ in range(20):
-        a = adapter_info()
+        a = adapter_info(want) if want else pick_adapter(preferred, master, quiet=True)
         if a and a["powered"]:
             emit("ok", f"Bluetooth is on ({a['name']} {a['address']})")
             return a
@@ -369,7 +486,7 @@ def ensure_powered():
 
 
 def cmd_prepare(args):
-    ensure_powered()
+    ensure_powered(getattr(args, "adapter", None))
 
 
 def privileged(script, use_pkexec):
@@ -430,19 +547,38 @@ def set_master(c, target):
 
 def cmd_set_master(args):
     c = pick_controller(args.device)
-    target = (args.address or (adapter_info() or {}).get("address") or "").upper()
+    if args.address:
+        target = args.address.upper()
+    else:
+        a = pick_adapter(getattr(args, "adapter", None), c.get("master"))
+        target = (a or {}).get("address", "").upper()
     if not target:
         die("No Bluetooth adapter address to write")
     set_master(c, target)
 
 
 def cmd_forget(args):
+    """Remove the controller from every adapter that holds it.
+
+    A half-registered record left on a second radio is exactly what makes a
+    controller look paired while no game ever sees it, so clear them all.
+    """
     address = args.address.upper()
-    rc, out = run(["bluetoothctl", "remove", address], timeout=10)
-    if rc == 0:
-        emit("ok", f"Removed {address} from BlueZ")
+    found = adapters()
+    removed = []
+    for a in found:
+        rc, out = bctl([f"remove {address}"], adapter=a["address"], timeout=10)
+        if re.search(r"has been removed", out, re.I):
+            removed.append(f"{a['address']} ({a['name']})")
+    if not found:
+        rc, out = run(["bluetoothctl", "remove", address], timeout=10)
+        if rc == 0:
+            emit("ok", f"Removed {address} from BlueZ")
+            return
+    if removed:
+        emit("ok", f"Removed {address} from {', '.join(removed)}")
     else:
-        die(f"Could not remove {address}: {out.strip() or 'not known to BlueZ'}")
+        die(f"Could not remove {address}: not known to any adapter")
 
 
 # --------------------------------------------------------------------------- #
@@ -468,20 +604,59 @@ def cmd_pair(args):
         emit("warn", "This looks like a clone controller. If it won't connect over Bluetooth, "
                      "run `ps3pair fix-clone` (sets ClassicBondedOnly=false).", hint="fix-clone")
 
-    adapter = ensure_powered()
+    adapter = ensure_powered(getattr(args, "adapter", None), controller.get("master"))
 
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
     loop = GLib.MainLoop()
-    state = {"phase": "plug", "trusted": False, "result": None, "rejected": False}
+    state = {"phase": "plug", "trusted": False, "result": None, "rejected": False,
+             "elsewhere": set(), "warned": set()}
+
+    def managed():
+        om = dbus.Interface(bus.get_object(BLUEZ, "/"), "org.freedesktop.DBus.ObjectManager")
+        return om.GetManagedObjects()
+
+    def adapter_object():
+        """D-Bus path of the adapter whose address we write into the controller."""
+        for path, ifaces in managed().items():
+            ad = ifaces.get("org.bluez.Adapter1")
+            if ad and str(ad.get("Address", "")).upper() == adapter["address"]:
+                return path
+        return None
+
+    try:
+        adapter_obj = adapter_object()
+    except dbus.DBusException as e:
+        die(f"Could not reach BlueZ: {e.get_dbus_message()}")
+    if not adapter_obj:
+        die(f"BlueZ does not expose adapter {adapter['address']}")
 
     def device_path():
-        om = dbus.Interface(bus.get_object(BLUEZ, "/"), "org.freedesktop.DBus.ObjectManager")
-        for path, ifaces in om.GetManagedObjects().items():
+        """
+        The controller's record on the adapter we are pairing against.
+
+        Records belonging to another adapter are deliberately ignored.
+        Trusting one of those would leave the controller calling a radio that
+        never registered it: it pairs, the LED settles, and no game ever sees
+        an input report.
+        """
+        prefix = adapter_obj + "/"
+        for path, ifaces in managed().items():
             dev = ifaces.get("org.bluez.Device1")
-            if dev and str(dev.get("Address", "")).upper() == address:
+            if not dev or str(dev.get("Address", "")).upper() != address:
+                continue
+            if path.startswith(prefix):
                 return path, dev
+            state["elsewhere"].add(path)
         return None, None
+
+    def note_elsewhere():
+        for path in sorted(state["elsewhere"] - state["warned"]):
+            state["warned"].add(path)
+            other = path.split("/dev_")[0].rsplit("/", 1)[-1]
+            emit("warn", f"This controller is also registered on {other}, which is not the "
+                         f"adapter being paired. That stale record is ignored; clear it with "
+                         f"`ps3pair forget {address}` if pairing keeps failing.")
 
     def set_trusted(path):
         if state["trusted"]:
@@ -581,6 +756,7 @@ def cmd_pair(args):
 
     def advance():
         check_journal()
+        note_elsewhere()
         try:
             path, dev = device_path()
         except dbus.DBusException:
@@ -651,19 +827,23 @@ def main():
 
     s = sub.add_parser("status", help="show adapter, controller and BlueZ state (default)")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--adapter", help="adapter address or name (default: BlueZ's default)")
     s.set_defaults(func=cmd_status)
 
     s = sub.add_parser("prepare", help="turn Bluetooth on")
+    s.add_argument("--adapter", help="adapter address or name (default: BlueZ's default)")
     s.set_defaults(func=cmd_prepare)
 
     s = sub.add_parser("pair", help="pair the USB-connected controller (guided)")
     s.add_argument("--device", help="hidraw node or controller address (default: first found)")
     s.add_argument("--timeout", type=int, default=120, help="seconds to wait (default 120)")
+    s.add_argument("--adapter", help="adapter address or name (default: BlueZ's default)")
     s.set_defaults(func=cmd_pair)
 
     s = sub.add_parser("set-master", help="only write the host address into the controller")
     s.add_argument("--device")
     s.add_argument("--address", help="host address (default: this machine's adapter)")
+    s.add_argument("--adapter", help="adapter address or name (default: BlueZ's default)")
     s.set_defaults(func=cmd_set_master)
 
     s = sub.add_parser("fix-clone", help="set ClassicBondedOnly=false so clone controllers can connect")
