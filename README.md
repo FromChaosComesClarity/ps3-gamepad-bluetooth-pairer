@@ -49,18 +49,50 @@ takes it all back out.
 4. Unplug and replug when it tells you to.
 5. Unplug, press PS. The LEDs stop blinking and you are on player 1.
 
+Leave the cable out once it is paired. A controller connected over USB and
+Bluetooth at the same time registers twice, and the kernel refuses the second
+one with `failed to claim input`: no joystick node, no input in games.
+
 It stays paired after that, PS button and done. A PS3 controller remembers one host only, so
 pairing it somewhere else unpairs it here.
+
+## More than one Bluetooth radio
+
+Worth knowing, because it cost me an evening. Plenty of wifi dongles and laptop
+cards carry a Bluetooth radio on the same chip, so `bluetoothctl list` shows two
+controllers when you were sure you only owned one. Mine was hiding inside a
+Realtek wifi stick, and since it enumerated first it became BlueZ's default.
+
+A PS3 controller stores exactly one host address. Pair against the wrong radio
+and the pad does everything right. It lights player 1 and looks perfect, and then
+no game sees a thing, because it is calling a radio that never registered it.
+
+`ps3pair status` lists every adapter and says it outright:
+
+```
+✗ Mismatch: the controller calls E0:AD:47:20:33:E5, but BlueZ registered it on
+  00:1A:7D:DA:71:12. It will pair and then do nothing.
+```
+
+Pick a radio with `--adapter`, by address or by name:
+
+```bash
+ps3pair status --adapter 00:1A:7D:DA:71:12
+ps3pair pair   --adapter 00:1A:7D:DA:71:12
+```
 
 ## From a shell
 
 ```bash
-ps3pair status              # adapter, controller, who it is paired to
+ps3pair status              # every adapter, controller, who it is paired to
 ps3pair pair                # the guided version of the above
 ps3pair fix-clone           # ClassicBondedOnly=false, backup kept, bluetooth restarted
-ps3pair forget <address>    # make BlueZ forget a controller
+ps3pair forget <address>    # make BlueZ forget a controller, on every adapter
 ps3pair --events pair       # JSON lines, which is what the GUI reads
 ```
+
+Add `--adapter <address|name>` to `status`, `prepare`, `pair` or `set-master` to
+work on a radio other than the default.
 
 The clone fix lets any HID device this machine already knows connect without bonding, not just
 the controller. That is the trade.
